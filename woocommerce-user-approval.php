@@ -1,151 +1,230 @@
-<?php 
-/*
-Plugin Name: WooCommerce User Approval 
-Description: Redirects users to login page if not logged in and restricts access to non-approved users.
-Version: 1.0
-Author: hmtechnology
-Author URI: https://github.com/hmtechnology
-License: GNU General Public License v3.0
-License URI: https://www.gnu.org/licenses/gpl-3.0.txt
-Plugin URI: https://github.com/hmtechnology/woocommerce-user-approval-plugin
-*/
+<?php
+/**
+ * Plugin Name:       WooCommerce User Approval
+ * Plugin URI:        https://github.com/hmtechnology/woocommerce-user-approval-plugin
+ * Description:       New WooCommerce customers can sign in only after the shop approves them.
+ * Version:           2.0.0
+ * Requires at least: 6.5
+ * Requires PHP:      8.1
+ * Requires Plugins:  woocommerce
+ * Author:            Nicola De Palma
+ * Author URI:        https://github.com/hmtechnology
+ * License:           GPL-3.0-or-later
+ * License URI:       https://www.gnu.org/licenses/gpl-3.0.txt
+ * Text Domain:       woocommerce-user-approval
+ *
+ * @package UserApproval
+ */
 
-// Prevent automatic login for newly registered users
-add_filter('woocommerce_registration_auth_new_customer', '__return_false');
+namespace NicolaDePalma\UserApproval;
 
-// Add a custom field for users approval status to user profile
-function custom_add_user_approval_field($user) {
-    ?>
-    <h3><?php _e('Approval Status', 'text_domain'); ?></h3>
-    <table class="form-table">
-        <tr>
-            <th><label for="user_approval"><?php _e('Approved', 'text_domain'); ?></label></th>
-            <td>
-                <input type="checkbox" name="user_approval" id="user_approval" value="1" <?php checked(get_user_meta($user->ID, 'user_approval', true), 1); ?> />
-                <span class="description"><?php _e('Select if you want to approve this user', 'text_domain'); ?></span>
-            </td>
-        </tr>
-    </table>
-    <?php
+defined( 'ABSPATH' ) || exit;
+
+/** User meta: 1 when approved. */
+const META = 'user_approval';
+
+add_action(
+	'before_woocommerce_init',
+	static function () {
+		if ( class_exists( \Automattic\WooCommerce\Utilities\FeaturesUtil::class ) ) {
+			\Automattic\WooCommerce\Utilities\FeaturesUtil::declare_compatibility( 'custom_order_tables', __FILE__, true );
+			\Automattic\WooCommerce\Utilities\FeaturesUtil::declare_compatibility( 'cart_checkout_blocks', __FILE__, true );
+		}
+	}
+);
+
+/**
+ * Approval concerns customers only, never people who also work on the site.
+ *
+ * Reads the capabilities already loaded in the user object: this runs while WordPress is still
+ * working out who the current user is, when user_can() could start that search again.
+ */
+function is_customer( \WP_User $user ): bool {
+	return in_array( 'customer', $user->roles, true ) && empty( $user->allcaps['edit_posts'] ) && empty( $user->allcaps['manage_woocommerce'] );
 }
-add_action('show_user_profile', 'custom_add_user_approval_field');
-add_action('edit_user_profile', 'custom_add_user_approval_field');
 
-// Save the approval status of users
-function custom_save_user_approval_field($user_id) {
-    if (!current_user_can('edit_user', $user_id)) {
-        return false;
-    }
-    update_user_meta($user_id, 'user_approval', isset($_POST['user_approval']) && $_POST['user_approval'] == 1 ? 1 : 0);
+function is_waiting( \WP_User $user ): bool {
+	return is_customer( $user ) && 1 !== (int) get_user_meta( $user->ID, META, true );
 }
-add_action('personal_options_update', 'custom_save_user_approval_field');
-add_action('edit_user_profile_update', 'custom_save_user_approval_field');
 
-// Add a column in the user list in the admin panel
-function add_user_approval_column($columns) {
-    $columns['user_approval'] = __('Approved', 'text_domain');
-    return $columns;
+/* ---------- Access ---------- */
+
+/** Refuses the sign-in, on every login form. Runs after the password check, so it tells nothing to whoever is guessing. */
+function refuse_login( $user ) {
+	if ( $user instanceof \WP_User && is_waiting( $user ) ) {
+		return new \WP_Error( 'not_approved', esc_html__( 'Your account is awaiting approval. We will email you as soon as it is active.', 'woocommerce-user-approval' ) );
+	}
+	return $user;
 }
-add_filter('manage_users_columns', 'add_user_approval_column');
+add_filter( 'authenticate', __NAMESPACE__ . '\refuse_login', 40 );
 
-// Add the contents of the "Approved" column for each user
-function display_user_approval_column_content($value, $column_name, $user_id) {
-    if ($column_name === 'user_approval') {
-        $user_approval = get_user_meta($user_id, 'user_approval', true);
-        return $user_approval ? __('Yes', 'text_domain') : __('No', 'text_domain');
-    }
-    return $value;
+/** Whatever let the customer in (an old cookie, an application password), pages and APIs treat them as a guest. */
+function refuse_session( $user_id ) {
+	$user = $user_id ? get_userdata( (int) $user_id ) : false;
+	return $user && is_waiting( $user ) ? false : $user_id;
 }
-add_filter('manage_users_custom_column', 'display_user_approval_column_content', 10, 3);
+add_filter( 'determine_current_user', __NAMESPACE__ . '\refuse_session', 99 );
 
-// Disable login for unapproved users for "customer" role
-function custom_remove_access_for_pending_customers() {
-    if ( is_user_logged_in() ) {
-        $current_user = wp_get_current_user();
-        if ( in_array( 'customer', (array) $current_user->roles ) && ! get_user_meta( $current_user->ID, 'user_approval', true ) ) {
-            wp_logout();
-            $my_account_url = get_permalink( get_option( 'woocommerce_myaccount_page_id' ) ); // Get WooCommerce My Account page URL
-            wp_redirect( $my_account_url . '?login_error=not_approved' );
-            exit;
-        }
-    }
+add_filter( 'woocommerce_registration_auth_new_customer', '__return_false' );
+
+/** Opening an account at checkout would sign the customer in and place the order before anyone approves them. */
+add_filter( 'woocommerce_checkout_registration_enabled', '__return_false', 99 );
+
+/* ---------- Approval ---------- */
+
+function set_approval( int $user_id, bool $approved ): void {
+	$user = get_userdata( $user_id );
+	if ( ! $user || ! is_customer( $user ) || is_waiting( $user ) !== $approved ) {
+		return; // Not a customer, or nothing changes.
+	}
+	update_user_meta( $user_id, META, $approved ? 1 : 0 );
+
+	if ( ! $approved ) {
+		\WP_Session_Tokens::get_instance( $user_id )->destroy_all();
+		return;
+	}
+	send(
+		$user->user_email,
+		__( 'Your account has been approved', 'woocommerce-user-approval' ),
+		sprintf(
+			/* translators: 1: customer name, 2: site name, 3: link to the account page. */
+			esc_html__( 'Hello %1$s, your account on %2$s is active. You can sign in here: %3$s', 'woocommerce-user-approval' ),
+			esc_html( $user->display_name ),
+			esc_html( site_name() ),
+			link_to( wc_get_page_permalink( 'myaccount' ) )
+		)
+	);
 }
-add_action( 'template_redirect', 'custom_remove_access_for_pending_customers' );
 
-// Function to display the error message on the "My Account" page if the user is not yet approved
-function display_login_error_message_on_my_account_page() {
-    if (isset($_GET['login_error']) && $_GET['login_error'] === 'not_approved') {
-        echo '<div class="woocommerce-error">';
-        _e('Your account is not yet active.', 'text_domain');
-        echo '</div>';
-    }
+function on_new_customer( int $user_id ): void {
+	$user = get_userdata( $user_id );
+	if ( ! $user || ! is_waiting( $user ) ) {
+		return;
+	}
+	send(
+		$user->user_email,
+		__( 'We received your registration', 'woocommerce-user-approval' ),
+		sprintf(
+			/* translators: 1: username, 2: site name. */
+			esc_html__( 'Hello %1$s, thank you for registering on %2$s. Your account is awaiting approval: we will email you as soon as it is active.', 'woocommerce-user-approval' ),
+			esc_html( $user->user_login ),
+			esc_html( site_name() )
+		)
+	);
+	send(
+		get_option( 'admin_email' ),
+		/* translators: %s: site name. */
+		sprintf( __( 'New customer to approve on %s', 'woocommerce-user-approval' ), site_name() ),
+		sprintf(
+			/* translators: 1: username, 2: email address, 3: link to the user profile. */
+			esc_html__( '%1$s (%2$s) registered and is waiting for approval: %3$s', 'woocommerce-user-approval' ),
+			esc_html( $user->user_login ),
+			esc_html( $user->user_email ),
+			link_to( admin_url( 'user-edit.php?user_id=' . $user_id . '#user_approval' ) )
+		)
+	);
+	if ( function_exists( 'wc_add_notice' ) && WC()->session ) {
+		wc_add_notice( esc_html__( 'Your account is awaiting approval. We will email you as soon as it is active.', 'woocommerce-user-approval' ), 'notice' );
+	}
 }
-add_action('woocommerce_before_customer_login_form', 'display_login_error_message_on_my_account_page');
+add_action( 'woocommerce_created_customer', __NAMESPACE__ . '\on_new_customer' );
 
-// Function to send a personalized email to the user when the account is created
-function custom_registration_email_notification($customer_id) {
-    $customer = new WC_Customer($customer_id);
-    $email = new WC_Emails();
-
-    $to = $customer->get_email();
-    $subject = __('Welcome to Our Store!', 'woocommerce');
-    $email_heading = __('Welcome to Our Store!', 'woocommerce');
-    $message = sprintf(
-        __('Hello %s,<br><br>Thank you for creating an account on %s. Your username is <strong>%s</strong>. You will be able to access your account area to view orders, change your password, and more at: <a href="%s">%s/login/</a> once the store administrator approves your account.', 'woocommerce'),
-        $customer->get_username(),
-        get_bloginfo('name'),
-        $customer->get_username(),
-        home_url(),
-        home_url()
-    );
-
-    // Send the email using the WooCommerce email template
-    $email->send($to, $subject, $email->wrap_message($email_heading, $message), '', '');
+function site_name(): string {
+	return wp_specialchars_decode( get_bloginfo( 'name' ), ENT_QUOTES );
 }
-add_action('woocommerce_created_customer', 'custom_registration_email_notification');
 
-// Send a personalized email to the user when the user's approval is checked from the back office
-function send_approval_notification_email($user_id) {
-    $previous_approval = get_user_meta($user_id, 'previous_user_approval', true);
-    
-    if (isset($_POST['user_approval']) && $_POST['user_approval'] == 1 && (!isset($previous_approval) || $_POST['user_approval'] != $previous_approval)) {
-        $user = get_user_by('id', $user_id);
-        $to = $user->user_email;
-        $subject = __('Your account has been approved', 'woocommerce');
-        $email_heading = __('Account Approval', 'woocommerce');
-        $message = sprintf(
-            __('Hello %s,<br><br>Your account on %s has been approved. You can access your account area to view orders, change your password, and more at: <a href="%s">%s/login/</a>.', 'woocommerce'),
-            $user->display_name,
-            get_bloginfo('name'),
-            home_url(),
-            get_bloginfo('url')
-        );
-
-        $email = new WC_Emails();
-        $email->send($to, $subject, $email->wrap_message($email_heading, $message), '', '');
-
-        update_user_meta($user_id, 'previous_user_approval', 1);
-    } elseif ((!isset($_POST['user_approval']) || (isset($_POST['user_approval']) && $_POST['user_approval'] != 1)) ) {
-        update_user_meta($user_id, 'previous_user_approval', 0);
-    }
+function link_to( string $url ): string {
+	return sprintf( '<a href="%1$s">%1$s</a>', esc_url( $url ) );
 }
-add_action('profile_update', 'send_approval_notification_email');
 
-// Function to send an email to the administrator when a new user registers
-function send_admin_new_user_email_notification($customer_id) {
-    $user = get_userdata($customer_id);
-    $admin_email = get_option('admin_email');
-
-    $subject = __('New user registered on ' . get_bloginfo('name'), 'woocommerce');
-    $message = sprintf(
-        __('A new user has registered on %s. User details:<br><br>Username: %s<br>Email: %s', 'woocommerce'),
-        get_bloginfo('name'),
-        $user->user_login,
-        $user->user_email
-    );
-
-    $headers[] = 'Content-Type: text/html; charset=UTF-8';
-
-    wp_mail($admin_email, $subject, $message, $headers);
+/** Sends with the look of the shop emails. $message is already escaped. */
+function send( string $to, string $subject, string $message ): void {
+	$mailer = WC()->mailer();
+	$mailer->send( $to, $subject, $mailer->wrap_message( esc_html( $subject ), wpautop( $message ) ) );
 }
-add_action('woocommerce_created_customer', 'send_admin_new_user_email_notification');
+
+/* ---------- Users screen ---------- */
+
+function render_field( \WP_User $user ): void {
+	if ( ! current_user_can( 'edit_users' ) || ! is_customer( $user ) ) {
+		return;
+	}
+	?>
+	<h2><?php esc_html_e( 'Customer approval', 'woocommerce-user-approval' ); ?></h2>
+	<table class="form-table" role="presentation">
+		<tr>
+			<th scope="row"><?php esc_html_e( 'Status', 'woocommerce-user-approval' ); ?></th>
+			<td>
+				<input type="hidden" name="user_approval_shown" value="1">
+				<label><input type="checkbox" name="user_approval" id="user_approval" value="1" <?php checked( ! is_waiting( $user ) ); ?>> <?php esc_html_e( 'Approved: this customer can sign in', 'woocommerce-user-approval' ); ?></label>
+				<p class="description"><?php esc_html_e( 'The customer gets an email when you approve them. If you remove the approval, they are signed out at once.', 'woocommerce-user-approval' ); ?></p>
+			</td>
+		</tr>
+	</table>
+	<?php
+}
+add_action( 'show_user_profile', __NAMESPACE__ . '\render_field' );
+add_action( 'edit_user_profile', __NAMESPACE__ . '\render_field' );
+
+function save_field( int $user_id ): void {
+	// phpcs:disable WordPress.Security.NonceVerification -- WordPress checks "update-user_{id}" before it fires these hooks.
+	if ( current_user_can( 'edit_users' ) && current_user_can( 'edit_user', $user_id ) && isset( $_POST['user_approval_shown'] ) ) {
+		set_approval( $user_id, isset( $_POST['user_approval'] ) );
+	}
+	// phpcs:enable
+}
+add_action( 'personal_options_update', __NAMESPACE__ . '\save_field' );
+add_action( 'edit_user_profile_update', __NAMESPACE__ . '\save_field' );
+
+add_filter(
+	'manage_users_columns',
+	static function ( $columns ) {
+		$columns[ META ] = __( 'Approved', 'woocommerce-user-approval' );
+		return $columns;
+	}
+);
+
+add_filter(
+	'manage_users_custom_column',
+	static function ( $value, $column, $user_id ) {
+		if ( META !== $column ) {
+			return $value;
+		}
+		$user = get_userdata( $user_id );
+		if ( ! $user || ! is_customer( $user ) ) {
+			return '&mdash;';
+		}
+		return is_waiting( $user ) ? '<strong>' . esc_html__( 'Waiting', 'woocommerce-user-approval' ) . '</strong>' : esc_html__( 'Yes', 'woocommerce-user-approval' );
+	},
+	10,
+	3
+);
+
+add_filter(
+	'bulk_actions-users',
+	static function ( $actions ) {
+		if ( current_user_can( 'edit_users' ) ) {
+			$actions['approve_customers']   = __( 'Approve customers', 'woocommerce-user-approval' );
+			$actions['unapprove_customers'] = __( 'Remove approval', 'woocommerce-user-approval' );
+		}
+		return $actions;
+	}
+);
+
+add_filter(
+	'handle_bulk_actions-users',
+	static function ( $url, $action, $user_ids ) {
+		if ( ! in_array( $action, array( 'approve_customers', 'unapprove_customers' ), true ) || ! current_user_can( 'edit_users' ) ) {
+			return $url;
+		}
+		check_admin_referer( 'bulk-users' ); // WordPress leaves this check to whoever adds the action.
+		foreach ( array_map( 'intval', (array) $user_ids ) as $user_id ) {
+			if ( current_user_can( 'edit_user', $user_id ) ) {
+				set_approval( $user_id, 'approve_customers' === $action );
+			}
+		}
+		return $url;
+	},
+	10,
+	3
+);

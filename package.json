@@ -1,0 +1,11 @@
+{
+  "name": "woocommerce-user-approval",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "wp-dry-run . --setup tests/setup.php --run \"node --test tests/behaviour.test.js\""
+  },
+  "devDependencies": {
+    "wp-dry-run": "github:hmtechnology/wp-dry-run"
+  }
+}
